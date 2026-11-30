@@ -3,8 +3,9 @@
 
 Objective (Wong et al. 2025): from 16-frame clips with 80 % of the patches masked,
 regress the sign priors of each frame (smooth L1, missing values masked), predict
-hand activity, plus variance / covariance regularisation on z_avg (`features`).
-The adversarial style loss is not used.
+hand activity, plus variance / covariance regularisation on z_avg (`features`), with the loss weights of
+the paper's Table 9. Targets are z-scored with prior_stats instead of the paper's scale
+factors psi. The adversarial style loss is not used.
 
 Model: backbone, fc, the temporal upsampler of the sign decoder and the activity head
 come from the base checkpoint; the prior projections are new (our MediaPipe priors,
@@ -51,6 +52,10 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 PRIOR_DIMS = {"hand_kpt": 2 * 21 * 3, "hand_angle": 2 * 19 * 2, "hand_dist": 2 * 5 * 11 * 3,
               "body_kpt": 17 * 3, "body_angle": 6 * 2, "inter_dist": 12 * 22 * 2}
+# Paper Table 9: angles 10, keypoints 10, distances 20, per hand. Our hand priors average
+# both hands, so their weight is doubled to keep the same total as left + right.
+PRIOR_W = {"hand_kpt": 20.0, "hand_angle": 20.0, "hand_dist": 40.0,
+           "body_kpt": 10.0, "body_angle": 10.0, "inter_dist": 20.0}
 
 
 def model_params():
@@ -188,12 +193,13 @@ def prior_losses(pred, batch):
 
 
 def var_cov(z):
+    """Paper eq. 3-6: sum over dimensions of max(0, 1 - std), sum of squared off-diagonal covariances."""
     z = z.float()
     std = torch.sqrt(z.var(0) + 1e-4)
-    var = F.relu(1 - std).mean()
+    var = F.relu(1 - std).sum()
     zc = z - z.mean(0)
-    c = zc.T @ zc / (len(z) - 1)
-    cov = (c.pow(2).sum() - c.diagonal().pow(2).sum()) / z.shape[1]
+    c = zc.T @ zc / len(z)
+    cov = c.pow(2).sum() - c.diagonal().pow(2).sum()
     return var, cov
 
 
@@ -206,7 +212,7 @@ def compute_loss(model, batch, args, device):
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
         y = model(x)
     losses = prior_losses(y["cls_head"], batch)
-    losses["recon"] = sum(losses[k] for k in sp.PRIORS)
+    losses["recon"] = sum(PRIOR_W[k] * losses[k] for k in sp.PRIORS)
     losses["act"] = F.binary_cross_entropy_with_logits(y["cls_active"].float(), batch["activity"])
     losses["act_acc"] = ((y["cls_active"] > 0).float() == batch["activity"]).float().mean()
     losses["var"], losses["cov"] = var_cov(y["features"])
@@ -277,13 +283,13 @@ def main():
     p.add_argument("--layer-decay", type=float, default=0.85)
     p.add_argument("--mask-ratio", type=float, default=0.8)
     p.add_argument("--head-only-steps", type=int, default=500)
-    p.add_argument("--w-act", type=float, default=1.0)
+    p.add_argument("--w-act", type=float, default=0.2)
     p.add_argument("--w-var", type=float, default=1.0)
-    p.add_argument("--w-cov", type=float, default=0.04)
+    p.add_argument("--w-cov", type=float, default=0.004)
     p.add_argument("--val-every", type=int, default=1000)
     p.add_argument("--val-clips-per-video", type=int, default=40)
     p.add_argument("--log-every", type=int, default=100)
-    p.add_argument("--num-workers", type=int, default=8)
+    p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--max-steps-this-job", type=int, default=None, help="stop early (testing)")
     args = p.parse_args()
