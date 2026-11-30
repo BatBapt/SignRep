@@ -12,7 +12,8 @@ come from the base checkpoint; the prior projections are new (our MediaPipe prio
 see signrep_priors.py). During the first --head-only-steps steps only the new and
 decoder layers are trained, so the random heads do not disturb the backbone.
 
-Data: videos from signrep_prep_l1.py (256x256), poses from signrep_pose_l1.py,
+Augmentations (paper, cheap CPU versions): random resized crop, colour jitter and
+colour-temperature shift, blur, grayscale. Data: videos from signrep_prep_l1.py (256x256), poses from signrep_pose_l1.py,
 statistics from signrep_priors.py. Train = videos in --train-list, val = all others.
 Validation runs without masking or augmentation (as at feature extraction); the best
 checkpoint is selected on the validation prior loss.
@@ -132,8 +133,8 @@ class L1Clips(torch.utils.data.Dataset):
             self.items = [(v, int(s)) for v in range(len(stems))
                           for s in np.linspace(0, self.n[v] - CLIP_LEN, k)]
         self.containers = {}
-        self.color = T.ColorJitter(0.3, 0.3, 0.3, 0.05)
-        self.blur = T.GaussianBlur(9, sigma=(0.1, 2.0))
+        self.color = T.ColorJitter(0.3, 0.3, 0.3)        # no hue: very slow on CPU
+        self.blur = T.GaussianBlur(5, sigma=(0.1, 1.5))
 
     def __len__(self):
         return self.args.steps * self.args.batch_size if self.train else len(self.items)
@@ -149,6 +150,8 @@ class L1Clips(torch.utils.data.Dataset):
         i, j, h, w = T.RandomResizedCrop.get_params(x, scale=(0.7, 1.0), ratio=(0.9, 1.1))
         x = TF.resized_crop(x, i, j, h, w, [IMG_SIZE, IMG_SIZE], antialias=True)
         x = self.color(x)
+        u = rng.uniform(-0.1, 0.1)                       # colour temperature (cheap Planckian-like jitter)
+        x = x * torch.tensor([1 + u, 1.0, 1 - u]).view(1, 3, 1, 1)
         if rng.random() < 0.2:
             x = self.blur(x)
         if rng.random() < 0.1:
@@ -289,7 +292,7 @@ def main():
     p.add_argument("--val-every", type=int, default=1000)
     p.add_argument("--val-clips-per-video", type=int, default=40)
     p.add_argument("--log-every", type=int, default=100)
-    p.add_argument("--num-workers", type=int, default=2)
+    p.add_argument("--num-workers", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--max-steps-this-job", type=int, default=None, help="stop early (testing)")
     args = p.parse_args()
@@ -326,11 +329,14 @@ def main():
     else:
         (out_dir / "config.json").write_text(json.dumps(vars(args), indent=2))
 
+    def worker_init(_):
+        torch.set_num_threads(1)                          # avoid thread oversubscription between workers
+
     sampler = range(start * args.batch_size, args.steps * args.batch_size)
     loader = torch.utils.data.DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler,
-                                         num_workers=args.num_workers, pin_memory=True,
+                                         num_workers=args.num_workers, pin_memory=True, worker_init_fn=worker_init,
                                          persistent_workers=args.num_workers > 0, drop_last=True)
-    val_loader = torch.utils.data.DataLoader(val_ds, batch_size=args.batch_size,
+    val_loader = torch.utils.data.DataLoader(val_ds, batch_size=args.batch_size, worker_init_fn=worker_init,
                                              num_workers=args.num_workers, pin_memory=True)
 
     fields = ["step", "lr", "train_total", "train_recon", "train_act", "train_var", "train_cov",
