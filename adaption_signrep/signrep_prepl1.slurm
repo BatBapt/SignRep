@@ -9,7 +9,7 @@
 source ~/.bashrc
 conda activate vjepa2-312
 
-python signrep_prep_l1.py \
+python adaption_signrep/signrep_prepl1.py \
     --video-dir /hpchome/baptiste26/data/RUV/L1_signers/cropped \
     --out-dir l1_256 \
     --pose-dir /hpchome/baptiste26/data/RUV/L1_signers/pose \
